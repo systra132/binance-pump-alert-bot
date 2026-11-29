@@ -1,6 +1,6 @@
 """Binance USDT perpetual futures: confirmed 1h short reversal WATCH Bot.
 
-Version 3.0.1. Notifications only; no trades, CSV or persistent state.
+Version 3.1.0. Notifications only; no trades, CSV or persistent state.
 Dependencies: aiohttp, python-dotenv (existing requirements.txt).
 """
 import asyncio
@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "3.0.1"
+VERSION = "3.1.0"
 BASE_URL = os.getenv("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com").rstrip("/")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 REQUEST_CONCURRENCY = max(1, int(os.getenv("REQUEST_CONCURRENCY", "8")))
@@ -28,15 +28,16 @@ RUN_BUFFER_SECONDS = max(5, int(os.getenv("RUN_BUFFER_SECONDS", "20")))
 
 # Fixed strategy parameters. Old DAILY_* and ABNORMAL_* env variables are ignored.
 MIN_VOLUME_USDT = 1_000_000.0
-MIN_REL_VOLUME = 1.5
-MIN_OI_RISE_PCT = 5.0
+MIN_REL_VOLUME = 2.0
+MIN_OI_RISE_PCT = 10.0
 MIN_UPPER_WICK_BODY = 1.0
 HIGH_LOOKBACK = 24
-VOLUME_LOOKBACK = 24
-VOLUME_BOTTOM_COUNT = 12
-OI_LOOKBACK = 24
-MA_PERIODS = (5, 10, 30, 50, 100)
-KLINE_LIMIT = 130
+VOLUME_LOOKBACK = 168
+VOLUME_BOTTOM_COUNT = 24
+OI_LOOKBACK = 168
+MA_PERIODS = (100,)
+MIN_HIGH_VS_MA100_RATIO = 1.20
+KLINE_LIMIT = 200
 JST = timezone(timedelta(hours=9))
 UTC = timezone.utc
 HOUR_MS = 3_600_000
@@ -68,7 +69,7 @@ class KlineCandidate:
 @dataclass(frozen=True)
 class Alert:
     candle: KlineCandidate
-    funding_rate: float
+    funding_rate: float | None
     oi_usdt: float
     oi_min_rise_pct: float
     oi_change_1h_pct: float
@@ -162,26 +163,22 @@ async def get_funding_map(session: aiohttp.ClientSession) -> dict[str, float]:
 
 
 def evaluate_klines(symbol: str, klines: list, target_boundary_ms: int) -> KlineCandidate | None:
-    # Explicit target boundary prevents accidentally using the previous hour
-    # when a symbol's most recent candle has not propagated to the API yet.
+    # Target must be the latest completed hour; never silently use an older bar.
     by_open = {int(k[0]): k for k in klines if len(k) > 7}
     target_open = target_boundary_ms - HOUR_MS
-    history = [by_open.get(target_open - i * HOUR_MS) for i in range(KLINE_LIMIT - 1, -1, -1)]
+    # Need 168 preceding bars plus the target, i.e. 169 consecutive confirmed bars.
+    needed_bars = max(VOLUME_LOOKBACK + 1, max(MA_PERIODS))
+    history = [by_open.get(target_open - i * HOUR_MS)
+               for i in range(needed_bars - 1, -1, -1)]
     if any(k is None for k in history):
-        # Fresh listings can have fewer than 130 bars: only 125 are required.
-        needed = [by_open.get(target_open - i * HOUR_MS) for i in range(124, -1, -1)]
-        if any(k is None for k in needed):
-            return None
-        history = needed
+        return None
     target = history[-1]
     if int(target[6]) >= target_boundary_ms:
         return None
-    opens = [finite_float(k[1]) for k in history]
-    highs = [finite_float(k[2]) for k in history]
-    lows = [finite_float(k[3]) for k in history]
-    closes = [finite_float(k[4]) for k in history]
-    volumes = [finite_float(k[7]) for k in history]  # quote asset volume in USDT
-    o, h, l, c = opens[-1], highs[-1], lows[-1], closes[-1]
+    o = finite_float(target[1])
+    h = finite_float(target[2])
+    l = finite_float(target[3])
+    c = finite_float(target[4])
     if not (o > c > 0 and h >= o and l <= c):
         return None
     body = o - c
@@ -189,17 +186,16 @@ def evaluate_klines(symbol: str, klines: list, target_boundary_ms: int) -> Kline
     if wick < MIN_UPPER_WICK_BODY * body:
         return None
     wick_body_pct = wick / body * 100.0
-    # Standard competition ranking: ties share the same rank.
-    high_rank = 1 + sum(value > h for value in highs[-HIGH_LOOKBACK:])
-    if high_rank > 3:
-        return None
+    closes = [finite_float(k[4]) for k in history]
     mas = {n: sum(closes[-n:]) / n for n in MA_PERIODS}
-    if not all(mas[short] > mas[long] for short in (5, 10) for long in (30, 50, 100)):
+    # The target candle's HIGH, not its close, must be >= MA100 * 1.20.
+    if h < mas[100] * MIN_HIGH_VS_MA100_RATIO:
         return None
+    volumes = [finite_float(k[7]) for k in history]  # USDT quote-asset volume
     volume = volumes[-1]
     if volume < MIN_VOLUME_USDT:
         return None
-    # Exclude the target bar; average the 12 lowest quote volumes of the prior 24 confirmed bars.
+    # Exclude target; compare it with mean of 24 smallest volumes in previous 168 bars.
     previous_volumes = volumes[-(VOLUME_LOOKBACK + 1):-1]
     base = sum(sorted(previous_volumes)[:VOLUME_BOTTOM_COUNT]) / VOLUME_BOTTOM_COUNT
     if base <= 0:
@@ -207,6 +203,9 @@ def evaluate_klines(symbol: str, klines: list, target_boundary_ms: int) -> Kline
     volume_multiple = volume / base
     if volume_multiple < MIN_REL_VOLUME:
         return None
+    # High rank remains informational; it is no longer a filter.
+    recent_highs = [finite_float(k[2]) for k in history[-HIGH_LOOKBACK:]]
+    high_rank = 1 + sum(value > h for value in recent_highs)
     return KlineCandidate(
         symbol, target_open, target_boundary_ms, o, h, l, c,
         high_rank, wick_body_pct, volume, volume_multiple, mas,
@@ -232,7 +231,7 @@ async def check_klines(
 
 
 def match_hourly_oi(rows: list[dict], boundary_ms: int) -> list[dict] | None:
-    """Require exact/near-boundary OI snapshots for all 24 consecutive hours.
+    """Require near-boundary OI snapshots for all 168 consecutive hours.
 
     OI timestamps are data snapshot times, not candlestick OHLC timestamps.
     Reject missing/stale buckets rather than silently aligning to the wrong hour.
@@ -262,16 +261,14 @@ async def check_market(
     session: aiohttp.ClientSession,
     sem: asyncio.Semaphore,
     candle: KlineCandidate,
-    funding_rate: float,
+    funding_rate: float | None,
 ) -> Alert | None:
-    if funding_rate <= 0:
-        return None
     async with sem:
         try:
             rows = await get_json(session, "/futures/data/openInterestHist", {
                 "symbol": candle.symbol,
                 "period": "1h",
-                "limit": 30,
+                "limit": 180,
                 "endTime": candle.end_boundary_ms + OI_TIME_TOLERANCE_MS,
             })
             if not isinstance(rows, list):
@@ -299,6 +296,7 @@ async def check_market(
 
 def discord_payload(a: Alert) -> dict:
     c = a.candle
+    fr_text = f"{a.funding_rate * 100:+.4f}%" if a.funding_rate is not None else "取得不可"
     return {
         "username": "Binance SHORT WATCH",
         "allowed_mentions": {"parse": []},
@@ -315,14 +313,14 @@ def discord_payload(a: Alert) -> dict:
                 {"name": "高値順位", "value": f"{c.high_rank}位 / 24本", "inline": True},
                 {"name": "上ヒゲ / 実体", "value": f"{c.wick_body_pct:.1f}%", "inline": True},
                 {"name": "出来高", "value": human_usdt(c.quote_volume), "inline": True},
-                {"name": "出来高倍率（直前24本の下位12本平均比）", "value": f"{c.volume_multiple:.2f}倍", "inline": True},
-                {"name": "FR（取得時点）", "value": f"{a.funding_rate * 100:+.4f}%", "inline": True},
+                {"name": "出来高倍率（直前168本の下位24本平均比）", "value": f"{c.volume_multiple:.2f}倍", "inline": True},
+                {"name": "FR（取得時点）", "value": fr_text, "inline": True},
                 {"name": "OI総額", "value": human_usdt(a.oi_usdt), "inline": True},
-                {"name": "24h最低OI比（数量）", "value": f"{a.oi_min_rise_pct:+.2f}%", "inline": True},
+                {"name": "168h最低OI比（数量）", "value": f"{a.oi_min_rise_pct:+.2f}%", "inline": True},
                 {"name": "1h OI変化率（数量）", "value": f"{a.oi_change_1h_pct:+.2f}%", "inline": True},
                 {"name": "3h OI変化率（数量）", "value": f"{a.oi_change_3h_pct:+.2f}%", "inline": True},
             ],
-            "footer": {"text": f"MA5/10 > MA30/50/100 | v{VERSION} | 自動売買なし"},
+            "footer": {"text": f"高値 >= MA100 × 1.20 | v{VERSION} | 自動売買なし"},
         }],
     }
 
@@ -351,17 +349,22 @@ async def send_discord(session: aiohttp.ClientSession, payload: dict) -> bool:
 async def scan(session: aiohttp.ClientSession, boundary_ms: int) -> None:
     start = asyncio.get_running_loop().time()
     symbols = await get_symbols(session)
-    funding = await get_funding_map(session)
+    # FR is informational only: a missing FR value must never exclude a symbol.
+    try:
+        funding = await get_funding_map(session)
+    except Exception as exc:
+        log.warning("Funding data unavailable (display only): %s", exc)
+        funding = {}
     sem = asyncio.Semaphore(REQUEST_CONCURRENCY)
     log.info("Checking %s symbols for candle ending %s UTC", len(symbols),
              datetime.fromtimestamp(boundary_ms / 1000, UTC).isoformat())
     k_results = await asyncio.gather(*(
         check_klines(session, sem, symbol, boundary_ms) for symbol in symbols
     ))
-    candidates = [c for c in k_results if c is not None and funding.get(c.symbol, 0) > 0]
-    log.info("Kline+FR candidates: %d", len(candidates))
+    candidates = [c for c in k_results if c is not None]
+    log.info("Kline candidates (FR not filtered): %d", len(candidates))
     market_results = await asyncio.gather(*(
-        check_market(session, sem, c, funding[c.symbol]) for c in candidates
+        check_market(session, sem, c, funding.get(c.symbol)) for c in candidates
     ))
     alerts = sorted((a for a in market_results if a),
                     key=lambda a: a.candle.volume_multiple, reverse=True)
