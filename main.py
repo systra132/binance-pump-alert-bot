@@ -1,6 +1,6 @@
 """Binance USDT perpetual futures: confirmed 1h short reversal WATCH Bot.
 
-Version 3.1.0. Notifications only; no trades, CSV or persistent state.
+Version 3.1.1. Notifications only; no trades, CSV or persistent state.
 Dependencies: aiohttp, python-dotenv (existing requirements.txt).
 """
 import asyncio
@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 BASE_URL = os.getenv("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com").rstrip("/")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 REQUEST_CONCURRENCY = max(1, int(os.getenv("REQUEST_CONCURRENCY", "8")))
@@ -72,8 +72,11 @@ class Alert:
     funding_rate: float | None
     oi_usdt: float
     oi_min_rise_pct: float
-    oi_change_1h_pct: float
-    oi_change_3h_pct: float
+    oi_change_1h_pct: float | None
+    oi_change_3h_pct: float | None
+    oi_valid_count: int
+    oi_missing_count: int
+    oi_missing_pct: float
 
 
 def finite_float(value: Any) -> float:
@@ -230,11 +233,11 @@ async def check_klines(
             return None
 
 
-def match_hourly_oi(rows: list[dict], boundary_ms: int) -> list[dict] | None:
-    """Require near-boundary OI snapshots for all 168 consecutive hours.
+def match_hourly_oi(rows: list[dict], boundary_ms: int) -> list[dict | None]:
+    """Align 168 OI hour-end snapshots to explicit time buckets.
 
-    OI timestamps are data snapshot times, not candlestick OHLC timestamps.
-    Reject missing/stale buckets rather than silently aligning to the wrong hour.
+    Do not shift older observations into gaps. A missing latest snapshot is
+    handled separately because it is essential to the signal calculation.
     """
     parsed = []
     for row in rows:
@@ -244,14 +247,15 @@ def match_hourly_oi(rows: list[dict], boundary_ms: int) -> list[dict] | None:
             usd = finite_float(row["sumOpenInterestValue"])
             if qty > 0 and usd >= 0:
                 parsed.append((ts, qty, usd))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-    matched = []
+    matched: list[dict | None] = []
     for i in range(OI_LOOKBACK - 1, -1, -1):
         expected = boundary_ms - i * HOUR_MS
         options = [item for item in parsed if abs(item[0] - expected) <= OI_TIME_TOLERANCE_MS]
         if not options:
-            return None
+            matched.append(None)
+            continue
         ts, qty, usd = min(options, key=lambda item: abs(item[0] - expected))
         matched.append({"timestamp": ts, "quantity": qty, "usdt": usd})
     return matched
@@ -274,20 +278,36 @@ async def check_market(
             if not isinstance(rows, list):
                 raise ValueError("invalid OI response")
             oi = match_hourly_oi(rows, candle.end_boundary_ms)
-            if oi is None:
-                log.warning("%s: OI snapshots missing for target hour; skipped", candle.symbol)
+            # Latest candle OI cannot be substituted by an older snapshot.
+            latest = oi[-1]
+            if latest is None:
+                log.warning("%s: latest hourly OI missing; skipped", candle.symbol)
                 return None
-            qty = [row["quantity"] for row in oi]
-            oi_min_rise = percent_change(qty[-1], min(qty))
+            valid = [row for row in oi if row is not None]
+            count = len(valid)
+            missing = OI_LOOKBACK - count
+            missing_pct = missing / OI_LOOKBACK * 100.0
+            # Compare latest against the minimum among all observed snapshots.
+            # With missing hours this is a conservative, partial-history check.
+            oi_min_rise = percent_change(latest["quantity"], min(row["quantity"] for row in valid))
             if oi_min_rise < MIN_OI_RISE_PCT:
                 return None
+            one_hour_ago = oi[-2]
+            three_hours_ago = oi[-4]
+            log.info("%s: OI valid=%d/%d missing=%d (%.2f%%)",
+                     candle.symbol, count, OI_LOOKBACK, missing, missing_pct)
             return Alert(
                 candle=candle,
                 funding_rate=funding_rate,
-                oi_usdt=oi[-1]["usdt"],
+                oi_usdt=latest["usdt"],
                 oi_min_rise_pct=oi_min_rise,
-                oi_change_1h_pct=percent_change(qty[-1], qty[-2]),
-                oi_change_3h_pct=percent_change(qty[-1], qty[-4]),
+                oi_change_1h_pct=(percent_change(latest["quantity"], one_hour_ago["quantity"])
+                                  if one_hour_ago is not None else None),
+                oi_change_3h_pct=(percent_change(latest["quantity"], three_hours_ago["quantity"])
+                                  if three_hours_ago is not None else None),
+                oi_valid_count=count,
+                oi_missing_count=missing,
+                oi_missing_pct=missing_pct,
             )
         except Exception as exc:
             log.warning("%s OI check failed: %s", candle.symbol, exc)
@@ -297,6 +317,19 @@ async def check_market(
 def discord_payload(a: Alert) -> dict:
     c = a.candle
     fr_text = f"{a.funding_rate * 100:+.4f}%" if a.funding_rate is not None else "取得不可"
+    if a.oi_missing_count == 0:
+        quality = "✅ OI欠損率 0.00%（0/168本）｜全データ取得"
+        color = 0x2ECC71  # green: complete OI history
+    elif a.oi_missing_pct <= 5.0:
+        quality = (f"⚠️ **OI欠損率 {a.oi_missing_pct:.2f}% "
+                   f"（{a.oi_missing_count}/168本）**｜一部欠損・参考判定")
+        color = 0xF1C40F  # amber: mild missing data
+    else:
+        quality = (f"🚨 **OI欠損率 {a.oi_missing_pct:.2f}% "
+                   f"（{a.oi_missing_count}/168本）**｜欠損多数・判定信頼性に注意")
+        color = 0xE74C3C  # red: severe missing data
+    def pct_or_unavailable(value: float | None) -> str:
+        return f"{value:+.2f}%" if value is not None else "取得不可（該当時刻のOI欠損）"
     return {
         "username": "Binance SHORT WATCH",
         "allowed_mentions": {"parse": []},
@@ -305,9 +338,10 @@ def discord_payload(a: Alert) -> dict:
             "url": f"https://www.binance.com/en/futures/{c.symbol}",
             "description": (
                 f"**確定足**：{candle_label(c.start_ms)}\n"
-                "**判定**：全条件一致（裁量確認用）"
+                "**判定**：全条件一致（裁量確認用）\n"
+                f"{quality}"
             ),
-            "color": 0xD94F55,
+            "color": color,
             "fields": [
                 {"name": "終値", "value": f"{price_text(c.close)} USDT", "inline": True},
                 {"name": "高値順位", "value": f"{c.high_rank}位 / 24本", "inline": True},
@@ -317,10 +351,10 @@ def discord_payload(a: Alert) -> dict:
                 {"name": "FR（取得時点）", "value": fr_text, "inline": True},
                 {"name": "OI総額", "value": human_usdt(a.oi_usdt), "inline": True},
                 {"name": "168h最低OI比（数量）", "value": f"{a.oi_min_rise_pct:+.2f}%", "inline": True},
-                {"name": "1h OI変化率（数量）", "value": f"{a.oi_change_1h_pct:+.2f}%", "inline": True},
-                {"name": "3h OI変化率（数量）", "value": f"{a.oi_change_3h_pct:+.2f}%", "inline": True},
+                {"name": "1h OI変化率（数量）", "value": pct_or_unavailable(a.oi_change_1h_pct), "inline": True},
+                {"name": "3h OI変化率（数量）", "value": pct_or_unavailable(a.oi_change_3h_pct), "inline": True},
             ],
-            "footer": {"text": f"高値 >= MA100 × 1.20 | v{VERSION} | 自動売買なし"},
+            "footer": {"text": f"OI取得 {a.oi_valid_count}/168本 | 高値 >= MA100 × 1.20 | v{VERSION} | 自動売買なし"},
         }],
     }
 
