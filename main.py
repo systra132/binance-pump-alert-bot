@@ -29,7 +29,7 @@ RUN_BUFFER_SECONDS = max(5, int(os.getenv("RUN_BUFFER_SECONDS", "20")))
 # Fixed strategy parameters. Old DAILY_* and ABNORMAL_* env variables are ignored.
 MIN_VOLUME_USDT = 1_000_000.0
 MIN_REL_VOLUME = 2.0
-MIN_OI_RISE_PCT = 10.0
+MIN_OI_RISE_PCT = 5.0
 MIN_UPPER_WICK_BODY = 1.0
 HIGH_LOOKBACK = 24
 VOLUME_LOOKBACK = 168
